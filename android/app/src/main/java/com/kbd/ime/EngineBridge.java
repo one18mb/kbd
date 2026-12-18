@@ -34,10 +34,13 @@ public interface EngineBridge {
     final class State {
         public final String preedit;
         public final String[] candidates;
+        /** libime 当前候选总数；candidates 是按 limit 截取的前缀。 */
+        public final int total;
 
-        public State(String preedit, String[] candidates) {
+        public State(String preedit, String[] candidates, int total) {
             this.preedit = preedit;
             this.candidates = candidates;
+            this.total = total;
         }
     }
 }

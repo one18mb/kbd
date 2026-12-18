@@ -74,6 +74,11 @@ final class KbdGestures {
         return p;
     }
 
+    /** 当前手势影响的矩形，供视图只重绘变化的按键。 */
+    float[] activeRect() {
+        return session == null ? null : session.rect;
+    }
+
     // ---------- 按下 ----------
 
     boolean down(float x, float y) {

@@ -14,12 +14,14 @@ import android.view.View;
 final class KbdPreeditView extends View {
 
     private final Paint fill = new Paint();
-    private final Paint ink = new Paint(Paint.ANTI_ALIAS_FLAG);
+    // 点阵字体不用抗锯齿，整数倍字号下保持锐利。
+    private final Paint ink = new Paint();
 
     private String content = "";
     private int pad;
     private int chipH;
     private int gap;
+    private int fontSize = 32;
 
     KbdPreeditView(Context context) {
         super(context);
@@ -29,7 +31,8 @@ final class KbdPreeditView extends View {
     void configure(boolean dark, KbdLayout layout) {
         fill.setColor(dark ? 0xFF000000 : 0xFFF7F7F7);
         ink.setColor(dark ? 0xFFFFFFFF : 0xFF111111);
-        ink.setTextSize(layout.preeditFont);
+        fontSize = layout.preeditFont;
+        ink.setTextSize(fontSize);
         pad = layout.preeditPad;
         chipH = layout.preeditH;
         gap = layout.preeditGap;
@@ -40,9 +43,9 @@ final class KbdPreeditView extends View {
         invalidate();
     }
 
-    /** 浮层宽度 = 文字宽 + 两侧 2px 内边距。 */
+    /** 浮层宽度 = Unifont 确定性字宽 + 两侧 2px 内边距。 */
     int widthFor(String text) {
-        return Math.round(ink.measureText(text)) + 2 * pad;
+        return KbdLayout.textWidth(text == null ? "" : text, fontSize) + 2 * pad;
     }
 
     @Override
@@ -59,13 +62,16 @@ final class KbdPreeditView extends View {
     }
 
     private String ellipsize(String text, int maxWidth) {
-        if (maxWidth <= 0 || ink.measureText(text) <= maxWidth) {
+        if (maxWidth <= 0 || KbdLayout.textWidth(text, fontSize) <= maxWidth) {
             return text;
         }
         String ellipsis = "…";
-        float avail = maxWidth - ink.measureText(ellipsis);
+        int avail = maxWidth - KbdLayout.textWidth(ellipsis, fontSize);
+        int width = KbdLayout.textWidth(text, fontSize);
         int end = text.length();
-        while (end > 0 && ink.measureText(text.substring(0, end)) > avail) {
+        while (end > 0 && width > avail) {
+            char ch = text.charAt(end - 1);
+            width -= KbdLayout.fullWidth(ch) ? fontSize : fontSize / 2;
             end--;
         }
         return text.substring(0, end) + ellipsis;

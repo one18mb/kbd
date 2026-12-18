@@ -28,6 +28,14 @@ public final class KbdIme extends InputMethodService implements KbdApp.Host {
     private KbdPreeditView preeditView;
     private android.icu.text.Transliterator traditional;
 
+    // 拼音浮层合并到下一帧更新，避免同一帧多次 setComposing 反复 show/update。
+    private String pendingPreedit;
+    private boolean preeditScheduled;
+    private String shownPreedit;
+    private int shownPreeditWidth = -1;
+    private int shownPreeditNight = -1;
+    private KbdLayout shownPreeditLayout;
+
     @Override
     public void onCreate() {
         super.onCreate();
@@ -105,14 +113,14 @@ public final class KbdIme extends InputMethodService implements KbdApp.Host {
     public void onFinishInputView(boolean finishingInput) {
         super.onFinishInputView(finishingInput);
         hideComposing();
-        engine.saveUserDict();
+        app.saveUserDict();
     }
 
     @Override
     public void onWindowHidden() {
         super.onWindowHidden();
         hideComposing();
-        engine.saveUserDict();
+        app.saveUserDict();
     }
 
     @Override
@@ -141,13 +149,34 @@ public final class KbdIme extends InputMethodService implements KbdApp.Host {
             hideComposing();
             return;
         }
+        pendingPreedit = text;
+        if (!preeditScheduled) {
+            preeditScheduled = true;
+            main.post(this::applyPreedit);
+        }
+    }
+
+    /** 同一帧内多次 setComposing 只更新一次浮层；内容/位置未变时跳过 update。 */
+    private void applyPreedit() {
+        preeditScheduled = false;
+        String text = pendingPreedit;
+        pendingPreedit = null;
+        if (text == null || text.isEmpty()) {
+            return;
+        }
         KbdInputView v = view;
         if (v == null || v.layout() == null || !v.isShown() || v.getWindowToken() == null) {
             return;
         }
         KbdLayout layout = v.layout();
         boolean night = app.isDark(KbdUi.isNight(this));
-
+        int width = Math.min(layout.preeditWidth,
+                KbdLayout.textWidth(text, layout.preeditFont) + 2 * layout.preeditPad);
+        if (preedit != null && preedit.isShowing() && text.equals(shownPreedit)
+                && width == shownPreeditWidth && (night ? 1 : 0) == shownPreeditNight
+                && layout == shownPreeditLayout) {
+            return;
+        }
         if (preeditView == null) {
             preeditView = new KbdPreeditView(this);
             preedit = new PopupWindow(preeditView);
@@ -159,11 +188,9 @@ public final class KbdIme extends InputMethodService implements KbdApp.Host {
             preedit.setElevation(0);
             preedit.setAnimationStyle(0);
         }
-
         preeditView.configure(night, layout);
         preeditView.setContent(text);
 
-        int width = Math.min(layout.preeditWidth, preeditView.widthFor(text));
         int height = layout.preeditH + layout.preeditGap;
         int x = layout.preeditLeft;
         // 浮层底边（含 4px 补满）贴键盘上沿：自输入视图左下角向上偏移
@@ -176,6 +203,10 @@ public final class KbdIme extends InputMethodService implements KbdApp.Host {
             preedit.setHeight(height);
             preedit.showAsDropDown(v, x, y);
         }
+        shownPreedit = text;
+        shownPreeditWidth = width;
+        shownPreeditNight = night ? 1 : 0;
+        shownPreeditLayout = layout;
     }
 
     @Override
@@ -184,6 +215,9 @@ public final class KbdIme extends InputMethodService implements KbdApp.Host {
     }
 
     private void hideComposing() {
+        pendingPreedit = null;
+        shownPreedit = null;
+        shownPreeditWidth = -1;
         if (preedit != null && preedit.isShowing()) {
             preedit.dismiss();
         }
@@ -263,5 +297,10 @@ public final class KbdIme extends InputMethodService implements KbdApp.Host {
         if (view != null) {
             view.invalidate();
         }
+    }
+
+    @Override
+    public void post(Runnable task) {
+        main.post(task);
     }
 }

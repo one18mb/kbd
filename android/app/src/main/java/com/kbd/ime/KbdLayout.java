@@ -108,6 +108,8 @@ final class KbdLayout {
     boolean gCappedByHeight;
     boolean overflow;
     double kbRatio;
+    /** 紧凑标签由几何一次性决定，避免每帧每键重复算字宽。 */
+    private boolean compact;
 
     KbdLayout(int width, int height, int b) {
         this(width, height, b, null);
@@ -140,6 +142,7 @@ final class KbdLayout {
         }
         totalH = kbH;
         kbRatio = kbH > 0 ? kbW / (double) kbH : 0;
+        compact = computeCompactLabels();
     }
 
     // ---------- 级 ----------
@@ -448,6 +451,10 @@ final class KbdLayout {
 
     /** 修饰键或 Tab/Esc 任一放不下，就一起用 Ct/Al/Sh + Ta/Es。 */
     boolean compactLabels() {
+        return compact;
+    }
+
+    private boolean computeCompactLabels() {
         int modKeyW = landscape ? outerW : k;
         int widest = Math.max(textWidth("Ctrl", S),
                 Math.max(textWidth("Alt", S), textWidth("Shft", S)));
@@ -532,10 +539,13 @@ final class KbdLayout {
     static final class CandItem {
         final int index;
         final int keys;
+        /** 候选按当前行宽折行后的各行文本，避免渲染层每帧重复折行。 */
+        final String[] lines;
 
-        CandItem(int index, int keys) {
+        CandItem(int index, int keys, String[] lines) {
             this.index = index;
             this.keys = keys;
+            this.lines = lines;
         }
     }
 
@@ -555,14 +565,14 @@ final class KbdLayout {
         for (int i = 0; i < candidates.size(); i++) {
             String text = candidates.get(i);
             int keys = candKeys(text, rowKeys);
-            int slots = candLines(text, rowKeys).length;
+            String[] lines = candLines(text, rowKeys);
             if (row == null || row.keys + keys > rowKeys) {
                 row = new CandRow();
                 rows.add(row);
             }
-            row.items.add(new CandItem(i, keys));
+            row.items.add(new CandItem(i, keys, lines));
             row.keys += keys;
-            row.slots = Math.max(row.slots, slots);
+            row.slots = Math.max(row.slots, lines.length);
         }
         return rows;
     }

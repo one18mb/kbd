@@ -2,9 +2,13 @@ package com.kbd.ime;
 
 import java.text.Normalizer;
 import java.util.ArrayList;
+import java.util.Collections;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
+import java.util.concurrent.ExecutionException;
+import java.util.concurrent.ExecutorService;
+import java.util.concurrent.Executors;
 import java.util.regex.Matcher;
 import java.util.regex.Pattern;
 
@@ -46,6 +50,9 @@ final class KbdApp {
         void hideKeyboard();
 
         void invalidate();
+
+        /** 把任务投递回主线程（后台引擎结果用）。 */
+        void post(Runnable task);
     }
 
     static final int KEY_DEL = 67;
@@ -70,6 +77,9 @@ final class KbdApp {
     private static final String ASCII_SHIFT_BASE = "`1234567890-=[]\\;',./";
 
     static final int CANDIDATE_LIMIT = 128;
+    /** 首屏只取可见窗口，滚动到边界再按页加载，避免每次按键构造上百个 Java 字符串。 */
+    static final int CANDIDATE_WINDOW = 32;
+    static final int CANDIDATE_PAGE = 16;
     static final int MAX_COMPOSING = 40;
     static final int MAX_ESCAPE = 24;   // 需容纳 \zh=zhongwenzhixing
 
@@ -108,6 +118,7 @@ final class KbdApp {
 
     String preedit = "";
     List<String> candidates = new ArrayList<>();
+    int candidateTotal;
     boolean expanded;
     int candidateRow;
 
@@ -119,6 +130,30 @@ final class KbdApp {
 
     /** 编辑器里当前是否有我们的 composing 文本。 */
     boolean composingShown;
+
+    // ---------- 引擎后台队列 ----------
+
+    private ExecutorService engineWorker;
+    private final Object engineLock = new Object();
+    private long queuedStateSeq;
+    private long appliedStateSeq;
+    private int engineEpoch;
+    private boolean applyPosted;
+    private EngineBridge.State pendingState;
+    private long pendingStateSeq;
+    private int pendingStateEpoch;
+    /** 已入队但尚未反映到 preedit 的拼音按键数（主线程）。 */
+    private int pendingInputs;
+
+    // ---------- 候选行缓存 ----------
+
+    private int candidateVersion;
+    private List<KbdLayout.CandRow> cachedRows;
+    private KbdLayout cachedRowsLayout;
+    private int cachedRowsRowKeys;
+    private List<String> cachedCandList;
+    private int cachedCandVersion;
+    private int cachedCandSize;
 
     KbdApp(Host host) {
         this.host = host;
@@ -132,7 +167,12 @@ final class KbdApp {
     void setEngine(LibimeEngine engine) {
         this.engine = engine;
         status = "";
-        refreshFromEngine();
+        if (engine != null && engine.isReady()) {
+            ensureEngineWorker();
+            refreshFromEngineSync();
+        } else {
+            applyEngineState(null);
+        }
     }
 
     // ---------- 几何输入 ----------
@@ -181,29 +221,144 @@ final class KbdApp {
         if (!KbdData.SCHEMES.containsKey(scheme)) {
             return;
         }
-        if (engine != null) {
-            engine.setScheme(scheme);
-        }
         host.onSchemeChanged(scheme);
-        refreshFromEngine();
+        if (engine != null && engine.isReady()) {
+            enqueueEngineState(() -> engine.setScheme(scheme), windowLimit());
+        } else {
+            applyEngineState(null);
+        }
         host.invalidate();
     }
 
-    private void refreshFromEngine() {
-        if (engine == null || !engine.isReady()) {
-            preedit = "";
-            candidates = new ArrayList<>();
-            expanded = false;
+    private int windowLimit() {
+        return Math.min(CANDIDATE_LIMIT, CANDIDATE_WINDOW);
+    }
+
+    private void ensureEngineWorker() {
+        if (engineWorker != null) {
             return;
         }
-        EngineBridge.State state = engine.state(CANDIDATE_LIMIT);
+        engineWorker = Executors.newSingleThreadExecutor(r -> {
+            Thread t = new Thread(r, "kbd-engine");
+            t.setDaemon(true);
+            return t;
+        });
+    }
+
+    /**
+     * 把会改变引擎状态的操作排到后台单线程按序执行，完成后把最新状态投递回主线程。
+     * 多个结果在主线程只应用最新一个（latest-wins）。
+     */
+    private void enqueueEngineState(Runnable op, int limit) {
+        ensureEngineWorker();
+        final long seq;
+        final int epoch;
+        synchronized (engineLock) {
+            seq = ++queuedStateSeq;
+            epoch = engineEpoch;
+        }
+        engineWorker.execute(() -> {
+            if (op != null) {
+                op.run();
+            }
+            EngineBridge.State st = engine.state(limit);
+            synchronized (engineLock) {
+                if (epoch != engineEpoch) {
+                    return;
+                }
+                pendingState = st;
+                pendingStateSeq = seq;
+                pendingStateEpoch = epoch;
+                if (!applyPosted) {
+                    applyPosted = true;
+                    host.post(this::applyPendingState);
+                }
+            }
+        });
+    }
+
+    /** 不需要回传状态的后台引擎操作（recordText / saveUserDict）。 */
+    private void enqueueEngineTask(Runnable task) {
+        ensureEngineWorker();
+        engineWorker.execute(task);
+    }
+
+    /** 主线程：应用后台已算好的最新状态。 */
+    private void applyPendingState() {
+        while (true) {
+            EngineBridge.State st;
+            long seq;
+            long latestQueued;
+            int epoch;
+            synchronized (engineLock) {
+                if (pendingState == null || pendingStateSeq <= appliedStateSeq) {
+                    applyPosted = false;
+                    return;
+                }
+                st = pendingState;
+                seq = pendingStateSeq;
+                latestQueued = queuedStateSeq;
+                epoch = pendingStateEpoch;
+                appliedStateSeq = seq;
+                applyPosted = false;
+            }
+            if (epoch != engineEpoch) {
+                continue;
+            }
+            if (seq == latestQueued) {
+                pendingInputs = 0;
+            }
+            applyEngineState(st);
+        }
+    }
+
+    /** 主线程：等后台队列清空并同步应用状态（需要立即读结果的交互用）。 */
+    private void flushEngine() {
+        if (engineWorker == null) {
+            return;
+        }
+        try {
+            engineWorker.submit(() -> { }).get();
+        } catch (InterruptedException e) {
+            Thread.currentThread().interrupt();
+            return;
+        } catch (ExecutionException e) {
+            return;
+        }
+        applyPendingState();
+    }
+
+    /** 只刷新候选/拼音，不触发新解码（切换简繁、刷新窗口用）。 */
+    private void refreshFromEngineAsync() {
+        if (engine == null || !engine.isReady()) {
+            applyEngineState(null);
+            return;
+        }
+        enqueueEngineState(null, windowLimit());
+    }
+
+    /** 后台队列清空后同步取一次状态（初始化、选词、切简繁等）。 */
+    private void refreshFromEngineSync() {
+        flushEngine();
+        if (engine == null || !engine.isReady()) {
+            applyEngineState(null);
+            return;
+        }
+        pendingInputs = 0;
+        applyEngineState(engine.state(windowLimit()));
+    }
+
+    private void applyEngineState(EngineBridge.State state) {
         preedit = state == null ? "" : state.preedit;
-        candidates = new ArrayList<>();
+        candidates.clear();
+        candidateTotal = 0;
         if (state != null) {
+            candidateTotal = Math.max(state.total, state.candidates.length);
             for (String c : state.candidates) {
                 candidates.add(outText(c));
             }
         }
+        candidateVersion++;
         if (candidates.isEmpty()) {
             expanded = false;
             candidateRow = 0;
@@ -220,15 +375,16 @@ final class KbdApp {
             host.finishComposing();
             composingShown = false;
         }
+        host.invalidate();
     }
 
     /** 切换输入框：清空组词，避免把上一处的拼音带过来。 */
     void restartComposition() {
-        if (engine != null && engine.isReady()) {
-            engine.reset();
-        }
+        pendingInputs = 0;
         preedit = "";
-        candidates = new ArrayList<>();
+        candidates.clear();
+        candidateTotal = 0;
+        candidateVersion++;
         expanded = false;
         candidateRow = 0;
         escape = false;
@@ -237,11 +393,19 @@ final class KbdApp {
             host.finishComposing();
             composingShown = false;
         }
+        if (engine != null && engine.isReady()) {
+            synchronized (engineLock) {
+                engineEpoch++;
+                pendingState = null;
+                applyPosted = false;
+            }
+            enqueueEngineState(() -> engine.reset(), windowLimit());
+        }
         host.invalidate();
     }
 
     boolean composing() {
-        return !preedit.isEmpty();
+        return !preedit.isEmpty() || pendingInputs > 0;
     }
 
     String displayPreedit() {
@@ -250,12 +414,31 @@ final class KbdApp {
 
     // ---------- 候选 ----------
 
+    /** 候选行装箱结果缓存：候选或布局不变时每帧复用，避免重复折行与分配。 */
+    List<KbdLayout.CandRow> candidateRows(KbdLayout L) {
+        if (L == null) {
+            return Collections.emptyList();
+        }
+        int rowKeys = L.landscape ? L.landRowKeys : KbdLayout.PORTRAIT_ROW_KEYS;
+        if (cachedRows == null || cachedRowsLayout != L || cachedRowsRowKeys != rowKeys
+                || cachedCandList != candidates || cachedCandVersion != candidateVersion
+                || cachedCandSize != candidates.size()) {
+            cachedRows = L.candidateRows(candidates, rowKeys);
+            cachedRowsLayout = L;
+            cachedRowsRowKeys = rowKeys;
+            cachedCandList = candidates;
+            cachedCandVersion = candidateVersion;
+            cachedCandSize = candidates.size();
+        }
+        return cachedRows;
+    }
+
     /** 常驻候选行：与展开面板同属一个序列，滚动时随 candidateRow 一起移动。 */
     KbdLayout.CandRow barRow() {
         if (layout == null) {
             return null;
         }
-        List<KbdLayout.CandRow> rows = layout.candidateRows(candidates);
+        List<KbdLayout.CandRow> rows = candidateRows(layout);
         if (rows.isEmpty()) {
             return null;
         }
@@ -267,7 +450,7 @@ final class KbdApp {
         if (layout == null) {
             return null;
         }
-        List<KbdLayout.CandRow> rows = layout.candidateRows(candidates);
+        List<KbdLayout.CandRow> rows = candidateRows(layout);
         int index = candidateRow + 1 + row;
         return index >= 0 && index < rows.size() ? rows.get(index) : null;
     }
@@ -298,13 +481,13 @@ final class KbdApp {
         switch (action) {
             case "simple":
                 variant = VARIANT_SIMPLE;
-                refreshFromEngine();
+                refreshFromEngineAsync();
                 host.onSettingsChanged(theme, variant);
                 host.invalidate();
                 break;
             case "trad":
                 variant = VARIANT_TRAD;
-                refreshFromEngine();
+                refreshFromEngineAsync();
                 host.onSettingsChanged(theme, variant);
                 host.invalidate();
                 break;
@@ -329,6 +512,7 @@ final class KbdApp {
     }
 
     private void commitIndex(int index) {
+        flushEngine();
         if (engine == null || !engine.isReady()) {
             return;
         }
@@ -340,7 +524,8 @@ final class KbdApp {
         if (text != null && !text.isEmpty()) {
             host.commitText(outText(text));
         }
-        refreshFromEngine();
+        pendingInputs = 0;
+        applyEngineState(engine.state(windowLimit()));
         if (!composing()) {
             expanded = false;
             candidateRow = 0;
@@ -361,7 +546,8 @@ final class KbdApp {
             return;
         }
         if (engine != null && engine.isReady()) {
-            engine.recordText(text);
+            final String value = text;
+            enqueueEngineTask(() -> engine.recordText(value));
         }
         host.commitText(text);
     }
@@ -443,6 +629,7 @@ final class KbdApp {
             executeEscape();
             return;
         }
+        flushEngine();
         if (composing()) {
             commitFirstCandidate();
             clearTempMods();
@@ -470,12 +657,12 @@ final class KbdApp {
             host.invalidate();
             return;
         }
+        flushEngine();
         if (composing() && engine != null && engine.isReady()) {
-            engine.backspace();
-            refreshFromEngine();
+            enqueueEngineState(() -> engine.backspace(), windowLimit());
         } else {
             if (engine != null && engine.isReady()) {
-                engine.recordBackspace();
+                enqueueEngineTask(() -> engine.recordBackspace());
             }
             host.sendKey(KEY_DEL, metaState());
         }
@@ -682,14 +869,15 @@ final class KbdApp {
     }
 
     private void appendPinyin(String id) {
-        if (preedit.length() >= MAX_COMPOSING) {
+        if (preedit.length() + pendingInputs >= MAX_COMPOSING) {
             return;
         }
         if (engine == null || !engine.isReady()) {
             return;
         }
-        engine.input(Character.toLowerCase(id.charAt(0)));
-        refreshFromEngine();
+        final char key = Character.toLowerCase(id.charAt(0));
+        pendingInputs++;
+        enqueueEngineState(() -> engine.input(key), windowLimit());
         host.invalidate();
     }
 
@@ -1060,8 +1248,48 @@ final class KbdApp {
     }
 
     void scrollCandidates(int rows) {
-        candidateRow = Math.max(0, Math.min(scrollCandidateMax(), candidateRow + rows));
+        flushEngine();
+        int next = Math.max(0, Math.min(scrollCandidateMax(), candidateRow + rows));
+        int guard = 0;
+        while (next == candidateRow && rows > 0
+                && candidates.size() < candidateCount() && guard++ < 8) {
+            if (!loadMoreCandidates()) {
+                break;
+            }
+            next = Math.max(0, Math.min(scrollCandidateMax(), candidateRow + rows));
+        }
+        candidateRow = next;
         host.invalidate();
+    }
+
+    private int candidateCount() {
+        return Math.max(candidateTotal, candidates.size());
+    }
+
+    /** 滚动到已加载窗口末端时按页补取候选；只在主线程、后台队列清空后调用。 */
+    private boolean loadMoreCandidates() {
+        if (engine == null || !engine.isReady()) {
+            return false;
+        }
+        int total = candidateCount();
+        if (candidates.size() >= total) {
+            return false;
+        }
+        int want = Math.min(CANDIDATE_LIMIT, Math.min(total, candidates.size() + CANDIDATE_PAGE));
+        if (want <= candidates.size()) {
+            return false;
+        }
+        EngineBridge.State state = engine.state(want);
+        if (state == null) {
+            return false;
+        }
+        candidateTotal = Math.max(state.total, state.candidates.length);
+        int old = candidates.size();
+        for (int i = old; i < state.candidates.length; i++) {
+            candidates.add(outText(state.candidates[i]));
+        }
+        candidateVersion++;
+        return candidates.size() > old;
     }
 
     /** 横屏：中列按 6 键一行流式装箱（与竖屏同一规则）；竖屏：10 键一行。 */
@@ -1070,11 +1298,16 @@ final class KbdApp {
             return 0;
         }
         if (landscape) {
-            return layout.candPanelScrollMax(
-                    layout.candidateRows(candidates, layout.landRowKeys),
-                    layout.kbH);
+            return layout.candPanelScrollMax(candidateRows(layout), layout.kbH);
         }
-        return layout.candScrollMax(layout.candidateRows(candidates));
+        return layout.candScrollMax(candidateRows(layout));
+    }
+
+    /** 后台写盘，避免在隐藏键盘时阻塞主线程。 */
+    void saveUserDict() {
+        if (engine != null && engine.isReady()) {
+            enqueueEngineTask(() -> engine.saveUserDict());
+        }
     }
 
     void setLandscape(boolean value) {

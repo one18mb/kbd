@@ -114,6 +114,10 @@ public final class LayoutPreview {
         public void invalidate() {
             invalidations++;
         }
+
+        public void post(Runnable task) {
+            task.run();
+        }
     }
 
     static final class Timer implements KbdGestures.Timer {

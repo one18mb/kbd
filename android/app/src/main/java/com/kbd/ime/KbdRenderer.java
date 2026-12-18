@@ -119,8 +119,7 @@ final class KbdRenderer {
     /** 横屏候选：中列 p 键一行，与竖屏同规则（偶数键宽、超长跨行、不截断）。 */
     private void drawLandscapeCandidates(Sink sink, KbdLayout L, KbdApp app,
                                          Pressed pressed, float panelH) {
-        List<KbdLayout.CandRow> rows = L.candidateRows(
-                app.candidates, L.landRowKeys);
+        List<KbdLayout.CandRow> rows = app.candidateRows(L);
         float top = 0;
         for (int ri = app.candidateRow; ri < rows.size(); ri++) {
             KbdLayout.CandRow row = rows.get(ri);
@@ -130,14 +129,14 @@ final class KbdRenderer {
             }
             float[][] rects = L.candRowRects(row, L.midX, top, h);
             for (int i = 0; i < row.items.size(); i++) {
-                int index = row.items.get(i).index;
+                KbdLayout.CandItem item = row.items.get(i);
+                int index = item.index;
                 float[] rect = rects[i];
                 boolean down = pressed.candIndex == index || pressed.expIndex == index;
                 if (down) {
                     sink.fillRect(rect[0], rect[1], rect[2], rect[3], textColor);
                 }
-                String[] lines = L.candLines(
-                        app.candidates.get(index), L.landRowKeys);
+                String[] lines = item.lines;
                 for (int li = 0; li < lines.length && li < row.slots; li++) {
                     float cy = top + li * (L.S + L.g) + L.S / 2f;
                     sink.text(lines[li], (rect[0] + rect[2]) / 2, cy, L.S,
@@ -177,7 +176,7 @@ final class KbdRenderer {
                 sink.fillRect(r[0], r[1], r[2], r[3], textColor);
             }
             // 常驻行只有 1 行高：超长词只露出首行
-            String line = L.candLines(app.candidates.get(item.index))[0];
+            String line = item.lines[0];
             sink.text(line, (r[0] + r[2]) / 2, (r[1] + r[3]) / 2,
                     L.S, down ? keyColor : textColor, true, 0);
         }
@@ -220,7 +219,7 @@ final class KbdRenderer {
     // ---------- 展开层 ----------
 
     private void drawExpanded(Sink sink, KbdLayout L, KbdApp app, Pressed pressed) {
-        List<KbdLayout.CandRow> rows = L.candidateRows(app.candidates);
+        List<KbdLayout.CandRow> rows = app.candidateRows(L);
         float top = L.expTop;
         float bottom = L.expTop + L.expH;
         for (int ri = app.candidateRow + 1; ri < rows.size(); ri++) {
@@ -237,7 +236,7 @@ final class KbdRenderer {
                 if (down) {
                     sink.fillRect(r[0], r[1], r[2], r[3], textColor);
                 }
-                String[] lines = L.candLines(app.candidates.get(item.index));
+                String[] lines = item.lines;
                 for (int li = 0; li < lines.length && li < row.slots; li++) {
                     float cy = top + li * (L.S + L.g) + L.S / 2f;
                     sink.text(lines[li], (r[0] + r[2]) / 2, cy, L.S,

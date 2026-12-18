@@ -209,6 +209,14 @@ public:
         return out;
     }
 
+    /** 当前候选总数（不构造字符串）；前端据此按需分页取候选。 */
+    int candidateCount() const {
+        if (!ready_ || !ctx_) {
+            return 0;
+        }
+        return static_cast<int>(ctx_->candidates().size());
+    }
+
     /**
      * 选中候选，返回本次新增的上屏文本。
      * selectedSentence() 会累积整段组词，因此这里按已上屏前缀做差，避免重复。
@@ -422,6 +430,7 @@ Java_com_kbd_ime_LibimeEngine_nativeState(JNIEnv *env, jclass, jint limit) {
     std::lock_guard<std::mutex> lock(engineMutex());
     std::string preedit = engine().preedit();
     std::vector<std::string> list = engine().candidates(limit);
+    int total = engine().candidateCount();
 
     jclass stringClass = env->FindClass("java/lang/String");
     jobjectArray array = env->NewObjectArray(
@@ -434,9 +443,10 @@ Java_com_kbd_ime_LibimeEngine_nativeState(JNIEnv *env, jclass, jint limit) {
 
     jclass stateClass = env->FindClass("com/kbd/ime/EngineBridge$State");
     jmethodID ctor = env->GetMethodID(stateClass, "<init>",
-                                      "(Ljava/lang/String;[Ljava/lang/String;)V");
+                                      "(Ljava/lang/String;[Ljava/lang/String;I)V");
     jstring pre = newString(env, preedit);
-    jobject state = env->NewObject(stateClass, ctor, pre, array);
+    jobject state = env->NewObject(stateClass, ctor, pre, array,
+                                   static_cast<jint>(total));
     env->DeleteLocalRef(pre);
     env->DeleteLocalRef(array);
     return state;

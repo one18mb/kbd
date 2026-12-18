@@ -73,6 +73,10 @@ public final class ParityTests {
         public void invalidate() {
             invalidations++;
         }
+
+        public void post(Runnable task) {
+            task.run();
+        }
     }
 
     private static int passed;
