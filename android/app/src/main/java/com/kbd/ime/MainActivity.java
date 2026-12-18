@@ -138,7 +138,7 @@ public final class MainActivity extends Activity {
         root.addView(row);
 
         TextView title = new TextView(this);
-        title.setText("键盘输入法(1)");
+        title.setText("键盘输入法");
         title.setTextSize(TypedValue.COMPLEX_UNIT_SP, 48);
         title.setTypeface(mono);
         title.setTextColor(text);

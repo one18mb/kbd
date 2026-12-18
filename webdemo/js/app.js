@@ -1147,9 +1147,8 @@
         if (/\.apk$/i.test(assets[i].name)) { apk = assets[i]; break; }
       }
       for (var j = 0; j < links.length; j++) {
-        var a = links[j];
-        a.href = apk ? apk.browser_download_url : rel.html_url;
-        if (ver) a.textContent = (a.id === 'downloadBtn' ? '下载 ' : '前往下载 ') + ver;
+        // 始终指向 releases/latest，不绑定具体版本号
+        links[j].href = 'https://github.com/one18mb/kbd/releases/latest';
       }
       if (ver && brand) brand.textContent = ver;
       if (ver && meta) {

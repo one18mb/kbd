@@ -23,12 +23,12 @@ public interface EngineBridge {
 ```
 
 ```java
-State = { String preedit; String[] candidates; }
+State = { String preedit; String[] candidates; int total; }
 ```
 
 - `dataDir`：只读词典目录，包含 `sc.dict`、`sc.lm`。
-- `userDir`：可写目录，保存 `history.bigram`。
-- 版本字符串：`kbd-engine 1.4 / libime 1.1.17`。
+- `userDir`：可写目录，保存 `history.bigram` 与 `context.dat`。
+- 版本字符串：`kbd-engine 1.5 / libime 1.1.17`。
 
 ## 2. 生命周期
 
@@ -36,7 +36,7 @@ State = { String preedit; String[] candidates; }
 setScheme(方案)      可先于 load；只记录，不要求引擎就绪
 load(dataDir, userDir)  加载词典/模型，恢复历史，创建 PinyinContext
 input/backspace/state/select  仅在 ready 时有效
-saveUserDict()       保存 UserLanguageModel；IME 收起或切换时调用
+saveUserDict()       保存 UserLanguageModel 与上下文状态；IME 收起或切换时调用
 ```
 
 - `LibimeEngine` 静态加载 `libkbd_engine.so`；JNI 方法全部转给 `engine.cpp` 的 `Engine`。
@@ -80,16 +80,18 @@ reset()         结束当前组词并清空候选，保留上文
 A（自学习）：
 
 - `select` 后若 `ctx_->selected()`，调用 `ctx_->learn()` 写入 `UserLanguageModel`。
-- `saveUserDict()` 把模型保存到 `userDir/history.bigram`；IME 收起时调用。
+- 逐字上屏的未登录组合（如化学名）会主动加入 `PinyinDictionary::UserDict` 并记入 `learnedWords_`，供后续匹配与分词。
+- `saveUserDict()` 把模型保存到 `userDir/history.bigram`，上下文状态保存到 `userDir/context.dat`；IME 收起时调用。
 
 B（跨输入框上文）：
 
-- 已选词通过 `selectedWordsWithPinyin()` 进入 `history_`，按字符裁到 10 字。
-- `recordText` 按 UTF-8 字符逐字加入 `history_`；`recordBackspace` 裁掉末尾一个字符。
+- 引擎维护**诚实字符缓冲** `history_`（最多 26 个 UTF-8 字符，含空格、英文、标点），选词按增量字符加入，非候选文本由 `recordText` 逐字加入，`recordBackspace` 裁掉末尾一个字符；每个汉字可附带 2 字节编码拼音。
+- 有效上文取末尾**连续汉字**：对这段文本用「静态词典/LM 词表 + 自学习用户词 + 单字兜底」做 Viterbi 分词，按 LM 概率选最优切分（用户词去掉 OOV 惩罚；按 LM 词边界切分，确保传给 libime 的 2 个词都落在真实词上），取最近连续 **2 个词**（理论上限 13×2=26 字）连同编码拼音传给 `PinyinContext::setContextWordsWithPinyin`，对齐 libime 的三元 LM；分词结果按历史变化缓存。
+- 同时保留最近 10 字汉字的**字符级窗口**，重排时贪婪使用整段窗口：融合四层加分——用户「上下文后缀 → 词」表、最近上文缓存、窗口内更早 token 的静态 LM 转移分、上文末尾完整 token 与候选首词拼成已知词（跨词边界，如“中”+“华”→“中华”）的组合分；组合词按真实前文 LM 状态打分并保留候选自身拼音/节点代价，权重常量在 `engine.cpp` 顶部，可调。重排前会统一 libime 候选分数口径（首个 nbest 候选含句尾转移，改取末词路径分）。
 - `reset` 结束当前组词并保留 `history_`，切换输入框不丢上文。
-- 上文匹配由 `PinyinContext` 处理，完整上文无匹配时回退到更短上下文。
+- `context.dat` 持久化字符缓冲、`learnedWords_` 与上下文词表；重启后恢复，并把用户词重新加入 `UserDict`。
 
-`history_` 只保留 10 字是设计选择：更短的上文更稳定，也限制内存与误联想。
+`history_` 保留 26 字是为了覆盖最长 2 词（13×2），字符级重排只使用最近 10 个连续汉字，限制误联想与计算量。分词按 LM 词边界而非最长匹配，避免把“你好”“一台”合成单个低频词，导致 2 词窗口实际只用到 1 个词。
 
 ## 6. 数据与构建
 
@@ -105,7 +107,7 @@ B（跨输入框上文）：
 
 - 引擎不联网，不申请网络权限；输入内容与自学习数据只在本机。
 - 简繁转换不在引擎内，由宿主 `KbdIme` 使用平台 ICU `Hans-Hant` 完成；无转换数据时保持原文。
-- 上文只保留 10 字；超长上文会被截断。
+- 诚实字符缓冲保留 26 字；传给 libime 的上下文最多最近 2 词，字符级重排窗口为最近 10 个连续汉字。
 - 性能指标（冷加载、单键延迟、内存、包体）随设备和词典版本变化，不在文档中承诺固定数值。
 
 源码入口：
