@@ -4,6 +4,7 @@ import android.app.Activity;
 import android.content.SharedPreferences;
 import android.content.pm.PackageInfo;
 import android.graphics.Typeface;
+import android.graphics.drawable.BitmapDrawable;
 import android.graphics.drawable.ColorDrawable;
 import android.os.Build;
 import android.os.Bundle;
@@ -232,6 +233,9 @@ public final class MainActivity extends Activity {
 
         ImageView qr = new ImageView(this);
         qr.setImageResource(R.drawable.grants_qr);
+        if (qr.getDrawable() instanceof BitmapDrawable) {
+            ((BitmapDrawable) qr.getDrawable()).setFilterBitmap(false);
+        }
         qr.setScaleType(ImageView.ScaleType.FIT_CENTER);
         qr.setBackgroundColor(0xFFFFFFFF);
         qr.setContentDescription("微信赞赏码");
